@@ -84,3 +84,29 @@ You can test the installation using the including benchmark suite:
 ```console
 $ make -C benchmarks all
 ```
+
+## Docker / Podman
+
+The `Dockerfile` builds the `vellvm_ll` branch from GitHub with pinned dependencies
+(Coq 8.20.1, MetaCoq 1.3.4, CompCert 3.13.1, Vellvm `40037b26`, LLVM 14) and checks
+that the LLVM backend's output for `veltesting/test1.v` is accepted by `llc`.
+`docker` works the same as `podman` in the commands below.
+
+Build the image (`--build-arg REF=<branch>` builds another branch; `JOBS` sets parallelism):
+
+```console
+$ podman build --build-arg JOBS=2 -t certicoq-vellvm .
+```
+
+Open a shell in it (CertiCoq is installed, `From CertiCoq.Plugin Require Import CertiCoq.` works anywhere):
+
+```console
+$ podman run --rm -it certicoq-vellvm
+```
+
+Build your local checkout with the image's toolchain (`:Z` is needed on SELinux systems such as Fedora;
+`--userns=keep-id` keeps build outputs owned by your user; `make all` must run before `make plugins`):
+
+```console
+$ podman run --rm -it --userns=keep-id -v "$PWD":/home/coq/work:Z -w /home/coq/work certicoq-vellvm bash -lc './configure.sh && make -j2 all && make -j2 plugins'
+```
