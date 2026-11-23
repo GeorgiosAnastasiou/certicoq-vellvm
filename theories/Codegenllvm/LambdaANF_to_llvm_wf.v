@@ -484,3 +484,331 @@ Proof.
   - eapply translate_fundefs_wf; eauto.
   - inversion Heq; subst; cbn; eapply translate_exp_to_block_wf; eauto.
 Qed.
+
+(** * Milestone 1b: temporaries are defined once
+
+    LLVM block labels and instruction results share one local namespace.
+    The generator names both with the counter ([tname n] = "%t<n>"), and source
+    variables with "%v<x>". We prove that, inside each function, no "%t" name is
+    defined twice (as a label or as an instruction result). *)
+
+From Coq Require Import Permutation.
+
+Definition is_t (id : raw_id) : bool :=
+  match id with
+  | Name (String c _) => Ascii.eqb c "t"%char
+  | _ => false
+  end.
+
+Lemma is_t_tname n : is_t (tname n) = true.
+Proof. reflexivity. Qed.
+
+Lemma is_t_var x : is_t (var_to_id x) = false.
+Proof. reflexivity. Qed.
+
+Definition code_defs (c : cg_code) : list raw_id :=
+  flat_map (fun ii => match fst ii with IId id => [id] | IVoid _ => [] end) c.
+
+Definition block_defs (b : block typ) : list raw_id := blk_id b :: code_defs (blk_code b).
+
+Definition defs_of (c : cg_code) (bs : list (block typ)) : list raw_id :=
+  code_defs c ++ flat_map block_defs bs.
+
+(* every "%t" name in [l] comes from the counter range [lo, hi), and none repeats *)
+Definition t_ok (l : list raw_id) (lo hi : Z) : Prop :=
+  (forall id, In id l -> is_t id = true -> exists n, lo <= n < hi /\ id = tname n) /\
+  NoDup (filter is_t l).
+
+Lemma Permutation_filter' {A} (f : A -> bool) l l' :
+  Permutation l l' -> Permutation (filter f l) (filter f l').
+Proof.
+  induction 1; cbn; auto.
+  - destruct (f x); auto.
+  - destruct (f x), (f y); auto; constructor.
+  - eapply perm_trans; eauto.
+Qed.
+
+Lemma t_ok_perm l l' lo hi : t_ok l lo hi -> Permutation l l' -> t_ok l' lo hi.
+Proof.
+  intros [I N] P; split.
+  - intros id Hin; apply I; eapply Permutation_in; [symmetry|]; eauto.
+  - eapply Permutation_NoDup; [apply Permutation_filter'|]; eauto.
+Qed.
+
+Lemma t_ok_app l1 l2 lo mid hi :
+  0 <= lo -> lo <= mid -> mid <= hi ->
+  t_ok l1 lo mid -> t_ok l2 mid hi -> t_ok (l1 ++ l2) lo hi.
+Proof.
+  intros ? ? ? [I1 N1] [I2 N2]; split.
+  - intros id Hin Ht; apply in_app_or in Hin as [Hin|Hin];
+      [destruct (I1 _ Hin Ht) as (n & ? & ->) | destruct (I2 _ Hin Ht) as (n & ? & ->)];
+      exists n; split; auto; lia.
+  - rewrite filter_app; apply NoDup_app; auto.
+    intros id F1 F2; apply filter_In in F1 as [G1 T1]; apply filter_In in F2 as [G2 _].
+    destruct (I1 _ G1 T1) as (n & ? & ->), (I2 _ G2 eq_refl) as (m & ? & Hm).
+    apply tname_inj in Hm; lia.
+Qed.
+
+Lemma t_ok_nil lo hi : t_ok [] lo hi.
+Proof. split; [intros ? []|constructor]. Qed.
+
+Lemma t_ok_weaken l lo hi lo' hi' : t_ok l lo hi -> lo' <= lo -> hi <= hi' -> t_ok l lo' hi'.
+Proof.
+  intros [I N] ? ?; split; auto.
+  intros id Hin Ht; destruct (I _ Hin Ht) as (n & ? & ->); exists n; split; auto; lia.
+Qed.
+
+Lemma code_defs_app c1 c2 : code_defs (c1 ++ c2) = code_defs c1 ++ code_defs c2.
+Proof. apply flat_map_app. Qed.
+
+Lemma blocks_defs_app (b1 b2 : list (block typ)) :
+  flat_map block_defs (b1 ++ b2) = flat_map block_defs b1 ++ flat_map block_defs b2.
+Proof. apply flat_map_app. Qed.
+
+Lemma defs_of_app c1 c2 b1 b2 :
+  Permutation (defs_of c1 b1 ++ defs_of c2 b2) (defs_of (c1 ++ c2) (b1 ++ b2)).
+Proof.
+  unfold defs_of; rewrite code_defs_app, blocks_defs_app, <- !app_assoc.
+  apply Permutation_app_head, Permutation_app_swap_app.
+Qed.
+
+Definition ids_ok {A} (m : genM A) : Prop :=
+  forall s a c bs s', 0 <= s -> m s = Ret (a, c, bs, s') ->
+    s <= s' /\ t_ok (defs_of c bs) s s'.
+
+Lemma ids_ok_bind {A B} (m : genM A) (f : A -> genM B) :
+  ids_ok m -> (forall a, ids_ok (f a)) ->
+  ids_ok (@ExtLib.Structures.Monad.bind genM Monad_genM A B m f).
+Proof.
+  intros Hm Hf s b c bs s' Hs H; rewrite bind_genM in H.
+  apply gen_bind_inv in H as (a & c1 & bs1 & s1 & c2 & bs2 & H1 & H2 & -> & ->).
+  apply Hm in H1 as [? T1]; auto; apply Hf in H2 as [? T2]; [|lia].
+  split; [lia|]; eapply t_ok_perm; [|apply defs_of_app].
+  eapply t_ok_app; eauto; lia.
+Qed.
+
+Lemma ids_ok_ret {A} (a : A) : ids_ok (@ExtLib.Structures.Monad.ret genM Monad_genM A a).
+Proof. intros s ? ? ? ? ? H; cbn in H; inversion H; split; [lia|apply t_ok_nil]. Qed.
+
+Lemma ids_ok_fail {A} msg : ids_ok (@gen_fail A msg).
+Proof. intros s ? ? ? ? ? H; discriminate. Qed.
+
+Lemma ids_ok_lift_err {A} (e : error A) : ids_ok (lift_err e).
+Proof. intros s ? ? ? ? ? H; destruct e; inversion H; split; [lia|apply t_ok_nil]. Qed.
+
+Lemma ids_ok_fresh_id : ids_ok fresh_id.
+Proof. intros s ? ? ? ? ? H; inversion H; split; [lia|apply t_ok_nil]. Qed.
+
+Lemma ids_ok_fresh_void : ids_ok fresh_void.
+Proof. intros s ? ? ? ? ? H; inversion H; split; [lia|apply t_ok_nil]. Qed.
+
+Lemma ids_ok_emit_void n i : ids_ok (emit (IVoid n, i)).
+Proof. intros s ? ? ? ? ? H; inversion H; split; [lia|apply t_ok_nil]. Qed.
+
+Lemma ids_ok_emit_var x i : ids_ok (emit (IId (var_to_id x), i)).
+Proof.
+  intros s ? ? ? ? ? H; inversion H; subst; split; [lia|split].
+  - intros id [<-|[]] Ht; rewrite is_t_var in Ht; discriminate.
+  - cbn; constructor.
+Qed.
+
+(* allocate a fresh "%t" name and define it by one instruction *)
+Lemma ids_ok_fresh_emit {A} (mk : raw_id -> instr typ) (r : raw_id -> A) :
+  ids_ok (@ExtLib.Structures.Monad.bind genM Monad_genM _ _ fresh_id (fun id =>
+          @ExtLib.Structures.Monad.bind genM Monad_genM _ _ (emit (IId id, mk id)) (fun _ =>
+          @ExtLib.Structures.Monad.ret genM Monad_genM _ (r id)))).
+Proof.
+  intros s ? ? ? ? ? H; cbn in H; inversion H; subst; split; [lia|split].
+  - intros id [<-|[]] _; exists s; split; [lia|reflexivity].
+  - cbn; repeat constructor; intros [].
+Qed.
+
+#[local] Hint Resolve ids_ok_ret ids_ok_fail ids_ok_lift_err ids_ok_fresh_id
+  ids_ok_fresh_void ids_ok_emit_void ids_ok_emit_var : ids.
+
+Ltac ids_step :=
+  cbv beta zeta;
+  first [ match goal with H : ids_ok ?k /\ _ |- ids_ok ?k => exact (proj1 H) end
+        | solve [eauto with ids]
+        | apply ids_ok_fresh_emit
+        | apply ids_ok_bind; [|intro]
+        | match goal with
+          | |- ids_ok (match ?x with _ => _ end) => destruct x
+          | |- ids_ok ((match ?x with _ => _ end) _) => destruct x
+          | |- ids_ok (if ?x then _ else _) => destruct x
+          end ].
+
+Ltac ids_solve := repeat ids_step.
+
+Lemma ids_ok_emit_op op : ids_ok (emit_op op).
+Proof. apply ids_ok_fresh_emit. Qed.
+Lemma ids_ok_gen_alloc n : ids_ok (gen_alloc n).
+Proof. unfold gen_alloc; ids_solve; apply ids_ok_emit_op. Qed.
+Lemma ids_ok_gen_store p v : ids_ok (gen_store p v).
+Proof. unfold gen_store; ids_solve. Qed.
+Lemma ids_ok_gen_gep p i : ids_ok (gen_gep p i).
+Proof. apply ids_ok_emit_op. Qed.
+Lemma ids_ok_gen_operand fs y : ids_ok (gen_operand fs y).
+Proof. unfold gen_operand; ids_solve; apply ids_ok_emit_op. Qed.
+Lemma ids_ok_bind_var_op x op : ids_ok (bind_var_op x op).
+Proof. apply ids_ok_emit_var. Qed.
+
+#[local] Hint Resolve ids_ok_emit_op ids_ok_gen_alloc ids_ok_gen_store ids_ok_gen_gep
+  ids_ok_gen_operand ids_ok_bind_var_op : ids.
+
+Lemma ids_ok_store_fields fs p i ys : ids_ok (store_fields fs p i ys).
+Proof. revert i; induction ys; intros; cbn; ids_solve. Qed.
+Lemma ids_ok_gen_args fs ys : ids_ok (gen_args fs ys).
+Proof. induction ys; cbn; ids_solve. Qed.
+Lemma ids_ok_gen_callee fs f n : ids_ok (gen_callee fs f n).
+Proof. unfold gen_callee; ids_solve. Qed.
+
+#[local] Hint Resolve ids_ok_store_fields ids_ok_gen_args ids_ok_gen_callee : ids.
+
+Lemma gen_arms_ids cenv penv fnames arms :
+  Forall (fun p => ids_ok (translate_exp cenv penv fnames (snd p))) arms ->
+  forall s cl c bs s', 0 <= s ->
+  gen_arms_of cenv penv fnames arms s = Ret (cl, c, bs, s') ->
+  c = [] /\ s <= s' /\ t_ok (flat_map block_defs bs) s s'.
+Proof.
+  induction arms as [|[ct ei] rest IH]; intros HF s cl c bs s' Hs H.
+  - cbn in H; inversion H; subst; split; [|split]; [reflexivity|lia|apply t_ok_nil].
+  - inversion HF as [|? ? Hei Hrest]; subst; cbn [snd] in Hei.
+    cbn [gen_arms_of] in H.
+    binv H M1 K1. destruct (get_ctor_rep cenv ct); cbn in M1; inversion M1; subst.
+    binv K1 M2 K2. cbn in M2; inversion M2; subst.
+    binv K2 M3 K3. apply capture_inv in M3 as (term & code & -> & -> & HE).
+    cbv beta iota in K3.
+    binv K3 M4 K4. cbn in M4; inversion M4; subst.
+    apply Hei in HE as (? & TE); [|lia].
+    binv K4 M5 K5. apply IH in M5 as (-> & ? & TR); auto; [|lia].
+    cbn in K5; inversion K5; subst.
+    split; [reflexivity|split; [lia|]].
+    rewrite !app_nil_l, ?app_nil_r, !blocks_defs_app; cbn [flat_map block_defs blk_id blk_code].
+    rewrite app_nil_r, app_assoc.
+    apply t_ok_app with (mid := x8); auto; try lia.
+    eapply t_ok_perm; [|apply Permutation_app_comm].
+    unfold block_defs at 1; cbn [blk_id blk_code].
+    change (?a :: ?l) with ([a] ++ l); rewrite <- app_assoc.
+    apply t_ok_app with (mid := x2 + 1); try lia.
+    + split; [intros id [<-|[]] _; exists x2; split; [lia|reflexivity] | repeat constructor; intros []].
+    + unfold defs_of in TE; exact TE.
+Qed.
+
+Lemma ecase_ids cenv penv fnames y arms :
+  Forall (fun p => ids_ok (translate_exp cenv penv fnames (snd p))) arms ->
+  ids_ok (translate_exp cenv penv fnames (Ecase y arms)).
+Proof.
+  intros HF s term c bs s' Hs H.
+  cbn [translate_exp] in H.
+  binv H M K.
+  eapply gen_arms_ids in M as (-> & Hs1 & TA); eauto.
+  cbn in K; inversion K; subst; clear K.
+  split; [lia|].
+  unfold defs_of; rewrite blocks_defs_app; cbn [code_defs app].
+  (* the arms' names come first in the counter; the ten dispatch names after *)
+  eapply t_ok_perm; [|apply Permutation_app_swap_app].
+  apply t_ok_app with (mid := x2); auto; try lia.
+  cbn; split.
+  - intros id Hin _; repeat destruct Hin as [<-|Hin]; try contradiction;
+      eexists; (split; [|reflexivity]); lia.
+  - repeat constructor; intros Hin; repeat destruct Hin as [Hin|Hin]; try contradiction;
+      apply tname_inj in Hin; lia.
+Qed.
+
+Theorem translate_exp_ids cenv penv fnames e :
+  ids_ok (translate_exp cenv penv fnames e).
+Proof.
+  enough (H : ids_ok (translate_exp cenv penv fnames e) /\
+              match e with
+              | Ecase _ arms => Forall (fun p => ids_ok (translate_exp cenv penv fnames (snd p))) arms
+              | _ => True
+              end) by apply H.
+  revert e; apply exp_ind'.
+  - intros x t ys e IH; split; [|exact I]; cbn [translate_exp]; ids_solve.
+  - intros v; split; [apply ecase_ids; constructor | constructor].
+  - intros v l c e IHe IHl.
+    assert (F : Forall (fun p => ids_ok (translate_exp cenv penv fnames (snd p))) ((c, e) :: l))
+      by (constructor; [apply IHe | apply IHl]).
+    split; [apply ecase_ids, F | exact F].
+  - intros x t n y e IH; split; [|exact I]; cbn [translate_exp]; ids_solve.
+  - intros x f ft ys e IH; split; [|exact I]; cbn [translate_exp]; ids_solve.
+  - intros fds e IH; split; [|exact I]; cbn [translate_exp]; ids_solve.
+  - intros f t ys; split; [|exact I]; cbn [translate_exp]; ids_solve.
+  - intros x p e IH; split; [|exact I]; cbn [translate_exp]; ids_solve.
+  - intros x p ys e IH; split; [|exact I]; cbn [translate_exp]; ids_solve.
+  - intros x; split; [|exact I]; cbn [translate_exp]; ids_solve.
+Qed.
+
+(** No "%t" name (block label or instruction result) is defined twice in a
+    function body. *)
+Definition t_unique (body : block typ * list (block typ)) : Prop :=
+  let '(entry, blks) := body in NoDup (filter is_t (flat_map block_defs (entry :: blks))).
+
+Theorem translate_exp_to_block_t_unique cenv penv fnames e body :
+  translate_exp_to_block cenv penv fnames e = Ret body -> t_unique body.
+Proof.
+  unfold translate_exp_to_block.
+  destruct (translate_exp cenv penv fnames e 0) as [|[[[term code] bs] s']] eqn:H;
+    intros Hr; inversion Hr; subst; clear Hr.
+  apply translate_exp_ids in H as (_ & _ & N); [|lia].
+  unfold t_unique; cbn [flat_map block_defs blk_id blk_code app].
+  change (filter is_t (Name "entry" :: ?l)) with (filter is_t l).
+  exact N.
+Qed.
+
+(** Every function body in a translated program comes from [translate_exp_to_block]. *)
+Lemma translate_fundefs_bodies cenv penv fnames fds tles :
+  translate_fundefs cenv penv fnames fds = Ret tles ->
+  forall d, In (TLE_Definition d) tles ->
+  exists e, translate_exp_to_block cenv penv fnames e = Ret (df_instrs d).
+Proof.
+  revert tles; induction fds as [f t params body fds' IH|]; intros tles H d Hin; cbn in H.
+  - destruct (translate_exp_to_block cenv penv fnames body) as [|instrs] eqn:Hb; [discriminate|].
+    destruct (translate_fundefs cenv penv fnames fds') as [|rest] eqn:Hr; [discriminate|].
+    inversion H; subst; clear H.
+    destruct Hin as [Heq|Hin]; [inversion Heq; subst; eauto | eapply IH; eauto].
+  - inversion H; subst; destruct Hin.
+Qed.
+
+Ltac prog_body H Hin :=
+  match type of H with context [translate_exp_to_block ?a ?b ?c ?d] =>
+    let Hb := fresh "Hb" in
+    destruct (translate_exp_to_block a b c d) as [|instrs] eqn:Hb; try rewrite Hb in H;
+    [discriminate|]
+  end;
+  inversion H; subst; clear H;
+  destruct Hin as [Heq|Hin]; [discriminate|];
+  apply in_app_or in Hin as [Hin|[Heq|[]]];
+  [ now apply prim_decls_no_defs in Hin | inversion Heq; subst; cbn; eauto ].
+
+Lemma translate_program_bodies cenv penv prog tles :
+  translate_program cenv penv prog = Ret tles ->
+  forall d, In (TLE_Definition d) tles ->
+  exists fnames e, translate_exp_to_block cenv penv fnames e = Ret (df_instrs d).
+Proof.
+  unfold translate_program; intros H d Hin.
+  destruct prog; [ prog_body H Hin | prog_body H Hin | prog_body H Hin | prog_body H Hin
+                 | | prog_body H Hin | prog_body H Hin | prog_body H Hin | prog_body H Hin ].
+  match type of H with context [translate_fundefs ?a ?b ?c ?d] =>
+    destruct (translate_fundefs a b c d) as [|fdefs] eqn:Hf end; try rewrite Hf in H; [discriminate|].
+  match type of H with context [translate_exp_to_block ?a ?b ?c ?d] =>
+    destruct (translate_exp_to_block a b c d) as [|instrs] eqn:Hb end; try rewrite Hb in H; [discriminate|].
+  inversion H; subst; clear H.
+  destruct Hin as [Heq|Hin]; [discriminate|].
+  apply in_app_or in Hin as [Hin|Hin]; [now apply prim_decls_no_defs in Hin|].
+  apply in_app_or in Hin as [Hin|[Heq|[]]].
+  - eapply translate_fundefs_bodies in Hf as [e He]; eauto.
+  - inversion Heq; subst; cbn; eauto.
+Qed.
+
+(** Milestone 1b: in every function of a translated program, each "%t"
+    temporary (label or value) is defined exactly once. *)
+Theorem translate_program_t_unique cenv penv prog tles :
+  translate_program cenv penv prog = Ret tles ->
+  forall d, In (TLE_Definition d) tles -> t_unique (df_instrs d).
+Proof.
+  intros H d Hin.
+  destruct (translate_program_bodies _ _ _ _ H d Hin) as (fnames & e & He).
+  eapply translate_exp_to_block_t_unique; eauto.
+Qed.
