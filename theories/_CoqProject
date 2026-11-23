@@ -113,6 +113,7 @@ Codegen/toplevel.v
 # Codegenllvm 
 Codegenllvm/LambdaANF_to_llvm.v
 Codegenllvm/toplevel.v
+Codegenllvm/LambdaANF_to_llvm_wf.v
 
 # Glue
 Glue/glue_utils.v
