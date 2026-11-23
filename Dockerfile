@@ -26,3 +26,38 @@ RUN opam pin add -y -n coq-vellvm.dev \
       "git+https://github.com/vellvm/vellvm.git#40037b26e4ac933c79fa41fcce06675382b5f8a0" \
  && opam install -y coq-vellvm \
  && opam clean -a -c -s --logs
+
+# ---------------------------------------------------------------------------
+FROM deps AS final
+
+ARG JOBS=2
+ARG REF=vellvm_ll
+ARG REPO=https://github.com/GeorgiosAnastasiou/certicoq-vellvm.git
+
+# Cache-buster: changes whenever the branch moves on GitHub, so a new push is
+# picked up by a plain rebuild while the dependency layers above stay cached.
+ADD https://api.github.com/repos/GeorgiosAnastasiou/certicoq-vellvm/git/refs/heads/${REF} /tmp/ref.json
+
+RUN git clone --branch ${REF} --depth 1 ${REPO} /home/coq/certicoq-vellvm
+WORKDIR /home/coq/certicoq-vellvm
+
+# `make all` first: from a clean tree `make plugins` alone builds theories twice
+# under -j and then fails on theories/ExtractionVanilla/extraction.vo.
+# podman (OCI format) ignores the base image's login SHELL, so load opam env explicitly.
+RUN eval $(opam env) \
+ && ./configure.sh \
+ && make -j${JOBS} all \
+ && make -j${JOBS} plugins \
+ && make -C libraries install \
+ && make -C theories install \
+ && make -C runtime install \
+ && make -C plugin install \
+ && make -C cplugin install
+
+# Smoke test: the LLVM backend's output must be accepted by llc.
+RUN eval $(opam env) \
+ && cd "$(mktemp -d)" \
+ && cp /home/coq/certicoq-vellvm/veltesting/test1.v . \
+ && coqc test1.v \
+ && llc test1.forty_two.ll -o /dev/null \
+ && echo "LLVM smoke test OK"
