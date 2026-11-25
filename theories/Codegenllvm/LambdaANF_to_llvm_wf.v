@@ -7,7 +7,6 @@
       ([outputs] included in [inputs], Vellvm's [Scope] notions).
  *)
 
-Unset Universe Checking. (* as in LambdaANF_to_llvm.v *)
 
 From Coq Require Import List ZArith Lia Strings.String Strings.Ascii DecimalNat.
 Import ListNotations.
@@ -1166,4 +1165,351 @@ Proof.
   - eapply translate_fundefs_v_unique; eauto.
   - inversion Heq; subst; cbn.
     exact (translate_exp_to_block_v_unique _ _ _ [] _ _ (NoDup_nil _) (fun _ H _ => H) H2 Hb).
+Qed.
+
+(** * Milestone 1d: every global name used by the code is declared
+
+    The generated code only uses a few instruction and operand shapes; every
+    operand is a local, an integer, or a global in [G]. For a translated
+    program, [G] is the list of names its top-level entities declare or define
+    ("malloc", the primitives in [prim_env], the program's functions, main). *)
+
+Section Globals.
+
+Variable G : list raw_id.
+
+Definition atom_g (e : LLVMAst.exp typ) : Prop :=
+  match e with
+  | EXP_Ident (ID_Global g) => In g G
+  | EXP_Ident (ID_Local _) => True
+  | EXP_Integer _ => True
+  | _ => False
+  end.
+
+Definition op_g (e : LLVMAst.exp typ) : Prop :=
+  match e with
+  | OP_IBinop _ _ a b => atom_g a /\ atom_g b
+  | OP_ICmp _ _ a b => atom_g a /\ atom_g b
+  | OP_Conversion _ _ a _ => atom_g a
+  | OP_GetElementPtr _ p idx => atom_g (snd p) /\ Forall (fun te => atom_g (snd te)) idx
+  | _ => False
+  end.
+
+Definition instr_g (i : instr typ) : Prop :=
+  match i with
+  | INSTR_Op op => op_g op
+  | INSTR_Call f args _ => atom_g (snd f) /\ Forall (fun a => atom_g (snd (fst a))) args
+  | INSTR_Load _ p _ => atom_g (snd p)
+  | INSTR_Store v p _ => atom_g (snd v) /\ atom_g (snd p)
+  | _ => False
+  end.
+
+Definition term_g (t : terminator typ) : Prop :=
+  match t with
+  | TERM_Ret v => atom_g (snd v)
+  | TERM_Br v _ _ => atom_g (snd v)
+  | TERM_Switch v _ _ => atom_g (snd v)
+  | TERM_Unreachable => True
+  | _ => False
+  end.
+
+Definition code_g (c : cg_code) : Prop := Forall (fun i => instr_g (snd i)) c.
+
+Definition block_g (b : block typ) : Prop :=
+  blk_phis b = [] /\ code_g (blk_code b) /\ term_g (blk_term b).
+
+Definition gok {A} (P : A -> Prop) (m : genM A) : Prop :=
+  forall s a c bs s', m s = Ret (a, c, bs, s') -> P a /\ code_g c /\ Forall block_g bs.
+
+Lemma gok_bind {A B} (P : A -> Prop) (Q : B -> Prop) (m : genM A) (f : A -> genM B) :
+  gok P m -> (forall a, P a -> gok Q (f a)) ->
+  gok Q (@ExtLib.Structures.Monad.bind genM Monad_genM A B m f).
+Proof.
+  intros Hm Hf s b c bs s' H; rewrite bind_genM in H.
+  apply gen_bind_inv in H as (a & c1 & bs1 & s1 & c2 & bs2 & H1 & H2 & -> & ->).
+  apply Hm in H1 as (Pa & C1 & B1); apply (Hf a Pa) in H2 as (Qb & C2 & B2).
+  split; [exact Qb|]; split; apply Forall_app; auto.
+Qed.
+
+Lemma gok_ret {A} (P : A -> Prop) (a : A) :
+  P a -> gok P (@ExtLib.Structures.Monad.ret genM Monad_genM A a).
+Proof. intros Ha s ? ? ? ? H; cbn in H; inversion H; subst; repeat constructor; auto. Qed.
+
+Lemma gok_ret_eq {A} (a : A) : gok (fun x => x = a) (@ExtLib.Structures.Monad.ret genM Monad_genM A a).
+Proof. apply gok_ret; reflexivity. Qed.
+
+Lemma gok_fail {A} (P : A -> Prop) msg : gok P (gen_fail msg).
+Proof. intros s ? ? ? ? H; discriminate. Qed.
+
+Lemma gok_lift_err {A} (e : error A) : gok (fun _ => True) (lift_err e).
+Proof. intros s ? ? ? ? H; destruct e; inversion H; subst; repeat constructor. Qed.
+
+Lemma gok_fresh_id : gok (fun _ => True) fresh_id.
+Proof. intros s ? ? ? ? H; inversion H; repeat constructor. Qed.
+
+Lemma gok_fresh_void : gok (fun _ => True) fresh_void.
+Proof. intros s ? ? ? ? H; inversion H; repeat constructor. Qed.
+
+Lemma gok_emit i : instr_g (snd i) -> gok (fun _ => True) (emit i).
+Proof. intros Hi s ? ? ? ? H; inversion H; subst; repeat constructor; auto. Qed.
+
+Lemma gok_emit_block b : block_g b -> gok (fun _ => True) (emit_block b).
+Proof. intros Hb s ? ? ? ? H; inversion H; subst; split; [exact I|split; [constructor|constructor; [exact Hb|constructor]]]. Qed.
+
+Lemma gok_capture {A} (P : A -> Prop) (m : genM A) :
+  gok P m -> gok (fun p => code_g (fst p) /\ P (snd p)) (capture m).
+Proof.
+  intros Hm s a c bs s' H; unfold capture in H.
+  destruct (m s) as [|[[[a0 c0] b0] s0]] eqn:E; [discriminate|].
+  inversion H; subst; apply Hm in E as (? & ? & ?); repeat split; auto; constructor.
+Qed.
+
+Ltac gauto :=
+  cbv beta; repeat match goal with H : _ /\ _ |- _ => destruct H end; cbn [fst snd] in *;
+  cbn [snd fst instr_g op_g term_g code_g block_g blk_phis blk_code blk_term malloc_fn var_operand];
+  repeat first [ assumption | exact I | reflexivity | split | constructor
+               | progress cbn [atom_g]; eauto ].
+
+Ltac gstep :=
+  cbv beta zeta;
+  match goal with
+  | |- gok _ (@ExtLib.Structures.Monad.bind _ _ _ _ _ _) =>
+      eapply gok_bind; [|let a := fresh "a" in let Ha := fresh "Ha" in intros a Ha; try subst a]
+  | |- gok ?P (@ExtLib.Structures.Monad.ret _ _ (LLVMAst.exp typ) _) => is_evar P; apply (gok_ret atom_g); gauto
+  | |- gok ?P (@ExtLib.Structures.Monad.ret _ _ _ _) => is_evar P; apply (gok_ret (fun _ => True)); exact I
+  | |- gok _ (@ExtLib.Structures.Monad.ret _ _ _ _) => apply gok_ret; gauto
+  | |- gok _ (gen_fail _) => apply gok_fail
+  | |- gok _ (lift_err _) => apply gok_lift_err
+  | |- gok _ fresh_id => apply gok_fresh_id
+  | |- gok _ fresh_void => apply gok_fresh_void
+  | |- gok _ (emit _) => apply gok_emit; gauto
+  | |- gok _ (emit_block _) => apply gok_emit_block; gauto
+  | |- gok _ (match ?x with _ => _ end) => destruct x eqn:?
+  | |- gok _ ((match ?x with _ => _ end) _) => destruct x eqn:?
+  | |- gok _ (if ?x then _ else _) => destruct x eqn:?
+  end; try subst.
+
+Lemma gok_emit_op op : op_g op -> gok atom_g (emit_op op).
+Proof. intros Hop; unfold emit_op; repeat gstep. Qed.
+
+Lemma gok_bind_var_op x op : op_g op -> gok (fun _ => True) (bind_var_op x op).
+Proof. intros Hop; unfold bind_var_op; repeat gstep. Qed.
+
+Lemma gok_gen_gep p i : atom_g p -> gok atom_g (gen_gep p i).
+Proof. intros Hp; apply gok_emit_op; gauto. Qed.
+
+Lemma gok_gen_store p v : atom_g p -> atom_g (snd v) -> gok (fun _ => True) (gen_store p v).
+Proof. destruct v; intros Hp Hv; unfold gen_store; repeat gstep. Qed.
+
+Hypothesis Hmalloc : In (Name "malloc") G.
+
+Lemma gok_gen_alloc n : gok atom_g (gen_alloc n).
+Proof.
+  unfold gen_alloc; repeat gstep.
+  apply gok_emit_op; gauto.
+Qed.
+
+Variable fnames : list var.
+Hypothesis Hfn : forall f, is_fname fnames f = true -> In (var_to_id f) G.
+
+Lemma gok_gen_operand y : gok (fun v => atom_g (snd v)) (gen_operand fnames y).
+Proof.
+  unfold gen_operand; repeat gstep.
+  - apply gok_emit_op; gauto.
+  - exact Ha.
+Qed.
+
+Lemma gok_store_fields p i ys : atom_g p -> gok (fun _ => True) (store_fields fnames p i ys).
+Proof.
+  revert i; induction ys as [|y ys IH]; intros i Hp; cbn [store_fields];
+    repeat first [ gstep | apply gok_gen_gep; exact Hp | apply gok_gen_operand
+                 | apply gok_gen_store; assumption | apply IH; exact Hp ].
+Qed.
+
+Lemma gok_gen_args ys : gok (Forall (fun a => atom_g (snd (fst a)))) (gen_args fnames ys).
+Proof.
+  induction ys as [|y ys IH]; cbn [gen_args];
+    repeat first [ gstep | apply gok_gen_operand | apply IH ].
+Qed.
+
+Lemma gok_gen_callee f n : gok (fun v => atom_g (snd v)) (gen_callee fnames f n).
+Proof.
+  unfold gen_callee; repeat gstep.
+  - apply gok_emit_op; gauto.
+  - exact Ha.
+Qed.
+
+
+Variable penv : prim_env.
+Hypothesis Hprim : forall p a cname b ar, M.get p penv = Some (a, cname, b, ar) ->
+  In (Name (bytestring.String.to_string cname)) G.
+
+Ltac gstep2 :=
+  first
+  [ gstep
+  | match goal with
+    | |- gok _ (bind_var_op _ _) => apply gok_bind_var_op; gauto
+    | |- gok _ (emit_op _) => apply gok_emit_op; gauto
+    | |- gok _ (gen_gep _ _) => apply gok_gen_gep; gauto
+    | |- gok _ (gen_store _ _) => apply gok_gen_store; gauto
+    | |- gok _ (store_fields _ _ _ _) => apply gok_store_fields; gauto
+    | |- gok _ (gen_operand _ _) => apply gok_gen_operand
+    | |- gok _ (gen_args _ _) => apply gok_gen_args
+    | |- gok _ (gen_callee _ _ _) => apply gok_gen_callee
+    | |- gok _ (gen_alloc _) => apply gok_gen_alloc
+    | |- gok _ (capture _) => apply gok_capture
+    | H : gok _ ?k /\ _ |- gok _ ?k => eapply (proj1 H)
+    | |- gok _ _ => solve [eauto]
+    end ].
+
+Lemma gen_arms_gok cenv arms :
+  Forall (fun p => gok term_g (translate_exp cenv penv fnames (snd p))) arms ->
+  gok (fun _ => True) (gen_arms_of cenv penv fnames arms).
+Proof.
+  induction arms as [|[ct ei] rest IH]; intros HF; cbn [gen_arms_of]; [repeat gstep2|].
+  inversion HF as [|? ? Hei Hrest]; subst; cbn [snd] in Hei.
+  repeat gstep2.
+Qed.
+
+Lemma ecase_gok cenv y arms :
+  Forall (fun p => gok term_g (translate_exp cenv penv fnames (snd p))) arms ->
+  gok term_g (translate_exp cenv penv fnames (Ecase y arms)).
+Proof.
+  intros HF; cbn [translate_exp].
+  eapply gok_bind; [apply (gen_arms_gok cenv arms HF) | intros cl _].
+  repeat gstep2.
+Qed.
+
+Theorem translate_exp_gok cenv e : gok term_g (translate_exp cenv penv fnames e).
+Proof.
+  enough (H : gok term_g (translate_exp cenv penv fnames e) /\
+              match e with
+              | Ecase _ arms => Forall (fun p => gok term_g (translate_exp cenv penv fnames (snd p))) arms
+              | _ => True
+              end) by apply H.
+  revert e; apply exp_ind'.
+  - intros x t ys e IH; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+  - intros v; split; [apply ecase_gok; constructor | constructor].
+  - intros v l c e IHe IHl.
+    assert (F : Forall (fun p => gok term_g (translate_exp cenv penv fnames (snd p))) ((c, e) :: l))
+      by (constructor; [apply IHe | apply IHl]).
+    split; [apply ecase_gok, F | exact F].
+  - intros x t n y e IH; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+  - intros x f ft ys e IH; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+  - intros fds e IH; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+  - intros f t ys; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+  - intros x p e IH; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+  - intros x p ys e IH; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+  - intros x; split; [|exact I]; cbn [translate_exp]; repeat gstep2.
+Qed.
+
+Lemma translate_exp_to_block_gok cenv e body :
+  translate_exp_to_block cenv penv fnames e = Ret body ->
+  Forall block_g (fst body :: snd body).
+Proof.
+  unfold translate_exp_to_block; intros H.
+  destruct (translate_exp cenv penv fnames e 0) as [|[[[term code] blks] s']] eqn:E; [discriminate|].
+  inversion H; subst; clear H.
+  apply translate_exp_gok in E as (Ht & Hc & Hb).
+  constructor; [repeat split; auto | exact Hb].
+Qed.
+
+End Globals.
+
+(** The names declared or defined by a list of top-level entities. *)
+Definition tle_names (tles : list (toplevel_entity typ (block typ * list (block typ)))) : list raw_id :=
+  flat_map (fun t => match t with
+                     | TLE_Declaration d => [dc_name d]
+                     | TLE_Definition d => [dc_name (df_prototype d)]
+                     | _ => []
+                     end) tles.
+
+Lemma tle_names_incl l l' : incl l l' -> incl (tle_names l) (tle_names l').
+Proof.
+  intros Hi x Hx; unfold tle_names in *.
+  apply in_flat_map in Hx as (y & Hy & Hx'); apply in_flat_map; eauto.
+Qed.
+
+Fixpoint fd_names (fds : fundefs) : list var :=
+  match fds with
+  | Fnil => []
+  | Fcons f _ _ _ fds' => f :: fd_names fds'
+  end.
+
+Lemma collect_fd_names fds e : collect_function_vars (Efun fds e) = fd_names fds.
+Proof. induction fds as [f t ps b fds' IH|]; cbn in *; [rewrite IH|]; reflexivity. Qed.
+
+Lemma translate_fundefs_names cenv penv fnames fds tl :
+  translate_fundefs cenv penv fnames fds = Ret tl -> tle_names tl = map var_to_id (fd_names fds).
+Proof.
+  revert tl; induction fds as [f t params body fds' IH|]; intros tl H; cbn in H.
+  - destruct (translate_exp_to_block cenv penv fnames body) eqn:Hb; [discriminate|].
+    destruct (translate_fundefs cenv penv fnames fds') as [|rest] eqn:Hr; [discriminate|].
+    inversion H; subst; clear H.
+    change (tle_names (?a :: ?l)) with (tle_names [a] ++ tle_names l).
+    rewrite (IH rest eq_refl); reflexivity.
+  - inversion H; reflexivity.
+Qed.
+
+Lemma prim_decls_names penv p a cname b ar :
+  M.get p penv = Some (a, cname, b, ar) ->
+  In (Name (bytestring.String.to_string cname)) (tle_names (prim_decls penv)).
+Proof.
+  intros H; apply M.elements_correct in H.
+  unfold prim_decls, tle_names; apply in_flat_map.
+  eexists; split; [apply in_map_iff; exists (p, (a, cname, b, ar)); split; [reflexivity | exact H] | left; reflexivity].
+Qed.
+
+Lemma is_fname_in fnames f : is_fname fnames f = true -> In f fnames.
+Proof.
+  unfold is_fname; intros H; apply existsb_exists in H as (g & Hg & E).
+  apply Pos.eqb_eq in E; subst; exact Hg.
+Qed.
+
+Definition body_g (G : list raw_id) (body : block typ * list (block typ)) : Prop :=
+  Forall (block_g G) (fst body :: snd body).
+
+(** Milestone 1d: every global name used in a translated function (callee or
+    function-pointer operand) is declared or defined by the program itself:
+    malloc, a primitive from [prim_env], or one of the program's functions.
+    The code also uses only the instruction and operand forms [block_g] allows. *)
+Theorem translate_program_globals cenv penv prog tles :
+  translate_program cenv penv prog = Ret tles ->
+  forall d, In (TLE_Definition d) tles -> body_g (tle_names tles) (df_instrs d).
+Proof.
+  intros H d Hin; unfold translate_program in H.
+  destruct prog;
+    repeat match type of H with
+           | context [translate_fundefs ?a ?b ?c ?d] =>
+               let E := fresh "Ef" in
+               destruct (translate_fundefs a b c d) eqn:E; try rewrite E in H; [discriminate|]
+           | context [translate_exp_to_block ?a ?b ?c ?d] =>
+               let E := fresh "Eb" in
+               destruct (translate_exp_to_block a b c d) eqn:E; try rewrite E in H; [discriminate|]
+           end;
+    cbv beta iota zeta in H; injection H as Ht;
+    (assert (Hm : In (Name "malloc") (tle_names tles))
+       by (rewrite <- Ht; apply in_flat_map; exists (TLE_Declaration malloc_decl);
+           split; left; reflexivity));
+    (assert (Hp : forall p a cname b ar, M.get p penv = Some (a, cname, b, ar) ->
+                  In (Name (bytestring.String.to_string cname)) (tle_names tles))
+       by (intros ? ? ? ? ? Hg; apply (tle_names_incl (prim_decls penv));
+           [rewrite <- Ht; intros y Hy; right; apply in_or_app; left; exact Hy
+           | eapply prim_decls_names; eauto]));
+    rewrite <- Ht in Hin; destruct Hin as [Heq|Hin]; try discriminate;
+    apply in_app_or in Hin as [Hin|Hin]; try (now apply prim_decls_no_defs in Hin).
+  all: try (destruct Hin as [Heq|[]]; inversion Heq; subst; cbn [df_instrs mk_main_def];
+            eapply translate_exp_to_block_gok; eauto; intros g Hg; cbn in Hg; discriminate).
+  (* Efun: the program's own functions *)
+  assert (Hfn : forall g, is_fname (collect_function_vars (Efun f prog)) g = true ->
+                In (var_to_id g) (tle_names tles)).
+  { intros g Hg; apply is_fname_in in Hg; rewrite collect_fd_names in Hg.
+    apply (tle_names_incl l); [rewrite <- Ht; intros y Hy; right; apply in_or_app; right;
+                               apply in_or_app; left; exact Hy|].
+    erewrite translate_fundefs_names by eassumption; apply in_map; exact Hg. }
+  apply in_app_or in Hin as [Hin|[Heq|[]]].
+  - eapply translate_fundefs_bodies in Ef as [e He]; [|exact Hin].
+    eapply translate_exp_to_block_gok; eauto.
+  - inversion Heq; subst; cbn [df_instrs mk_main_def].
+    eapply translate_exp_to_block_gok; eauto.
 Qed.
