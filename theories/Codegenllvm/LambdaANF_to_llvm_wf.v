@@ -812,3 +812,358 @@ Proof.
   destruct (translate_program_bodies _ _ _ _ H d Hin) as (fnames & e & He).
   eapply translate_exp_to_block_t_unique; eauto.
 Qed.
+
+(** * Milestone 1c: source variables are defined once
+
+    Every "%v<x>" name defined in a function is a parameter or the binder of a
+    LambdaANF variable [x]. Assuming CertiCoq's [unique_bindings] invariant of
+    the input program, no "%v" name is defined twice. *)
+
+From CertiCoq.LambdaANF Require identifiers Ensembles_util.
+From Coq Require Import DecimalPos.
+
+Lemma pos_to_str_inj p q : pos_to_str p = pos_to_str q -> p = q.
+Proof.
+  unfold pos_to_str; intros H.
+  apply (f_equal bytestring.String.of_string) in H; rewrite !bs_of_to_string in H.
+  apply string_of_uint_inj in H.
+  apply (f_equal Pos.of_uint) in H; rewrite !DecimalPos.Unsigned.of_to in H.
+  now inversion H.
+Qed.
+
+Lemma var_to_id_inj x y : var_to_id x = var_to_id y -> x = y.
+Proof. unfold var_to_id; intros H; inversion H; now apply pos_to_str_inj. Qed.
+
+Definition is_v (id : raw_id) : bool :=
+  match id with
+  | Name (String c _) => Ascii.eqb c "v"%char
+  | _ => false
+  end.
+
+Lemma is_v_var x : is_v (var_to_id x) = true.
+Proof. reflexivity. Qed.
+
+(* the "%v" definitions among the code and blocks emitted by a computation *)
+Definition vl (c : cg_code) (bs : list (block typ)) : list raw_id := filter is_v (defs_of c bs).
+
+Lemma vl_app c1 c2 b1 b2 : Permutation (vl c1 b1 ++ vl c2 b2) (vl (c1 ++ c2) (b1 ++ b2)).
+Proof. unfold vl; rewrite <- filter_app; apply Permutation_filter', defs_of_app. Qed.
+
+(* emits no "%v" definition *)
+Definition nov {A} (m : genM A) : Prop :=
+  forall s a c bs s', m s = Ret (a, c, bs, s') -> vl c bs = [].
+
+(* every "%v" definition binds a variable of [S], and none repeats *)
+Definition vok {A} (S : var -> Prop) (m : genM A) : Prop :=
+  forall s a c bs s', m s = Ret (a, c, bs, s') ->
+    (forall id, In id (vl c bs) -> exists x, S x /\ id = var_to_id x) /\ NoDup (vl c bs).
+
+Lemma nov_bind {A B} (m : genM A) (f : A -> genM B) :
+  nov m -> (forall a, nov (f a)) -> nov (@ExtLib.Structures.Monad.bind genM Monad_genM A B m f).
+Proof.
+  intros Hm Hf s b c bs s' H; rewrite bind_genM in H.
+  apply gen_bind_inv in H as (a & c1 & bs1 & s1 & c2 & bs2 & H1 & H2 & -> & ->).
+  pose proof (vl_app c1 c2 bs1 bs2) as P; rewrite (Hm _ _ _ _ _ H1), (Hf _ _ _ _ _ _ H2) in P.
+  now apply Permutation_nil in P.
+Qed.
+
+Lemma nov_ret {A} (a : A) : nov (@ExtLib.Structures.Monad.ret genM Monad_genM A a).
+Proof. intros s ? ? ? ? H; cbn in H; inversion H; reflexivity. Qed.
+Lemma nov_fail {A} msg : nov (@gen_fail A msg).
+Proof. intros s ? ? ? ? H; discriminate. Qed.
+Lemma nov_lift_err {A} (e : error A) : nov (lift_err e).
+Proof. intros s ? ? ? ? H; destruct e; inversion H; reflexivity. Qed.
+Lemma nov_fresh_id : nov fresh_id.
+Proof. intros s ? ? ? ? H; inversion H; reflexivity. Qed.
+Lemma nov_fresh_void : nov fresh_void.
+Proof. intros s ? ? ? ? H; inversion H; reflexivity. Qed.
+Lemma nov_emit_void n i : nov (emit (IVoid n, i)).
+Proof. intros s ? ? ? ? H; inversion H; reflexivity. Qed.
+Lemma nov_fresh_emit {A} (mk : raw_id -> instr typ) (r : raw_id -> A) :
+  nov (@ExtLib.Structures.Monad.bind genM Monad_genM _ _ fresh_id (fun id =>
+       @ExtLib.Structures.Monad.bind genM Monad_genM _ _ (emit (IId id, mk id)) (fun _ =>
+       @ExtLib.Structures.Monad.ret genM Monad_genM _ (r id)))).
+Proof. intros s ? ? ? ? H; cbn in H; inversion H; reflexivity. Qed.
+
+#[local] Hint Resolve nov_ret nov_fail nov_lift_err nov_fresh_id nov_fresh_void nov_emit_void : nov.
+
+Ltac nov_solve :=
+  repeat (cbv beta zeta;
+          first [ solve [eauto with nov]
+                | apply nov_fresh_emit
+                | apply nov_bind; [|intro]
+                | match goal with
+                  | |- nov (match ?x with _ => _ end) => destruct x
+                  | |- nov (if ?x then _ else _) => destruct x
+                  end ]).
+
+Lemma nov_emit_op op : nov (emit_op op).
+Proof. apply nov_fresh_emit. Qed.
+Lemma nov_gen_alloc n : nov (gen_alloc n).
+Proof. unfold gen_alloc; nov_solve; apply nov_emit_op. Qed.
+Lemma nov_gen_store p v : nov (gen_store p v).
+Proof. unfold gen_store; nov_solve. Qed.
+Lemma nov_gen_gep p i : nov (gen_gep p i).
+Proof. apply nov_emit_op. Qed.
+Lemma nov_gen_operand fs y : nov (gen_operand fs y).
+Proof. unfold gen_operand; nov_solve; apply nov_emit_op. Qed.
+#[local] Hint Resolve nov_emit_op nov_gen_alloc nov_gen_store nov_gen_gep nov_gen_operand : nov.
+Lemma nov_store_fields fs p i ys : nov (store_fields fs p i ys).
+Proof. revert i; induction ys; intros; cbn; nov_solve. Qed.
+Lemma nov_gen_args fs ys : nov (gen_args fs ys).
+Proof. induction ys; cbn; nov_solve. Qed.
+Lemma nov_gen_callee fs f n : nov (gen_callee fs f n).
+Proof. unfold gen_callee; nov_solve. Qed.
+#[local] Hint Resolve nov_store_fields nov_gen_args nov_gen_callee : nov.
+
+Lemma vok_nov {A} S (m : genM A) : nov m -> vok S m.
+Proof.
+  intros H s a c bs s' Hm; rewrite (H _ _ _ _ _ Hm); split; [intros ? []|constructor].
+Qed.
+
+Lemma vok_prefix {A B} S (m : genM A) (f : A -> genM B) :
+  nov m -> (forall a, vok S (f a)) -> vok S (@ExtLib.Structures.Monad.bind genM Monad_genM A B m f).
+Proof.
+  intros Hm Hf s b c bs s' H; rewrite bind_genM in H.
+  apply gen_bind_inv in H as (a & c1 & bs1 & s1 & c2 & bs2 & H1 & H2 & -> & ->).
+  pose proof (vl_app c1 c2 bs1 bs2) as P; rewrite (Hm _ _ _ _ _ H1) in P; cbn in P.
+  apply Hf in H2 as [I N]; split.
+  - intros id Hin; apply I; eapply Permutation_in; [symmetry|]; eauto.
+  - eapply Permutation_NoDup; eauto.
+Qed.
+
+(* define source variable [x], then continue with [k] *)
+Lemma vok_bind_var {B} (S S' : var -> Prop) x i (k : genM B) :
+  ~ S' x -> vok S' k -> (forall y, y = x \/ S' y -> S y) ->
+  vok S (@ExtLib.Structures.Monad.bind genM Monad_genM _ B (emit (IId (var_to_id x), i)) (fun _ => k)).
+Proof.
+  intros Hx Hk HS s b c bs s' H; rewrite bind_genM in H.
+  apply gen_bind_inv in H as (a & c1 & bs1 & s1 & c2 & bs2 & H1 & H2 & -> & ->).
+  inversion H1; subst; clear H1.
+  pose proof (vl_app [(IId (var_to_id x), i)] c2 [] bs2) as P; cbn in P.
+  apply Hk in H2 as [I N]; split.
+  - intros id Hin; eapply Permutation_in in Hin; [|symmetry; exact P].
+    destruct Hin as [<-|Hin]; [exists x; split; auto|].
+    destruct (I _ Hin) as (y & ? & ->); exists y; split; auto.
+  - eapply Permutation_NoDup; [exact P|]; constructor; auto.
+    intros Hin; destruct (I _ Hin) as (y & ? & Hy); apply var_to_id_inj in Hy; subst; auto.
+Qed.
+
+Definition vfacts (S : var -> Prop) (L : list raw_id) : Prop :=
+  (forall id, In id L -> exists x, S x /\ id = var_to_id x) /\ NoDup L.
+
+Lemma vfacts_perm S L L' : vfacts S L -> Permutation L L' -> vfacts S L'.
+Proof.
+  intros [I N] P; split; [intros id Hin; apply I; eapply Permutation_in; [symmetry|]; eauto
+                         | eapply Permutation_NoDup; eauto].
+Qed.
+
+Lemma vfacts_app (S1 S2 S : var -> Prop) L1 L2 :
+  vfacts S1 L1 -> vfacts S2 L2 -> (forall x, S1 x -> S2 x -> False) ->
+  (forall x, S1 x \/ S2 x -> S x) -> vfacts S (L1 ++ L2).
+Proof.
+  intros [I1 N1] [I2 N2] D HS; split.
+  - intros id Hin; apply in_app_or in Hin as [Hin|Hin];
+      [destruct (I1 _ Hin) as (x & ? & ->) | destruct (I2 _ Hin) as (x & ? & ->)]; eauto.
+  - apply NoDup_app; auto; intros id H1 H2.
+    destruct (I1 _ H1) as (x & ? & ->), (I2 _ H2) as (y & ? & Hy).
+    apply var_to_id_inj in Hy; subst; eauto.
+Qed.
+
+Lemma disjoint_elim {A} (S1 S2 : Ensembles.Ensemble A) x :
+  Ensembles.Disjoint A S1 S2 -> S1 x -> S2 x -> False.
+Proof. intros [D] H1 H2; apply (D x); constructor; auto. Qed.
+
+(* the "%v" definitions of case arms: those of the arm bodies *)
+Lemma gen_arms_vok cenv penv fnames y arms :
+  Forall (fun p => identifiers.unique_bindings (snd p) ->
+                   vok (identifiers.bound_var (snd p)) (translate_exp cenv penv fnames (snd p))) arms ->
+  identifiers.unique_bindings (Ecase y arms) ->
+  vok (identifiers.bound_var (Ecase y arms)) (gen_arms_of cenv penv fnames arms).
+Proof.
+  induction arms as [|[ct ei] rest IH]; intros HF HU s cl c bs s' H.
+  - cbn in H; inversion H; subst; split; [intros ? []|constructor].
+  - inversion HF as [|? ? Hei Hrest]; subst; cbn [snd] in Hei.
+    inversion HU; subst.
+    match goal with
+    | H1 : identifiers.unique_bindings (Ecase _ rest), H2 : identifiers.unique_bindings ei,
+      H3 : Ensembles.Disjoint _ _ _ |- _ => rename H1 into HUr, H2 into HUe, H3 into HD
+    end.
+    cbn [gen_arms_of] in H.
+    binv H M1 K1. destruct (get_ctor_rep cenv ct); cbn in M1; inversion M1; subst.
+    binv K1 M2 K2. cbn in M2; inversion M2; subst.
+    binv K2 M3 K3. apply capture_inv in M3 as (term & code & -> & -> & HE).
+    cbv beta iota in K3.
+    binv K3 M4 K4. cbn in M4; inversion M4; subst.
+    apply (Hei HUe) in HE.
+    binv K4 M5 K5. apply (IH Hrest HUr) in M5.
+    cbn in K5; inversion K5; subst.
+    eapply vfacts_perm.
+    + eapply vfacts_app; [exact HE | exact M5 | |].
+      * intros z H1 H2; eapply disjoint_elim; eauto.
+      * intros z [Hx|Hx].
+        -- econstructor; [exact Hx | left; reflexivity].
+        -- inversion Hx; subst; econstructor; [eassumption | right; eassumption].
+    + unfold vl, defs_of.
+      rewrite !app_nil_l, ?app_nil_r, !blocks_defs_app, !filter_app.
+      cbn [flat_map block_defs blk_id blk_code app filter is_v tname String.append].
+      rewrite ?filter_app, <- !app_assoc, app_nil_r.
+      (* A ++ B ++ C ++ D  ~  C ++ B ++ A ++ D *)
+      etransitivity; [apply Permutation_app_head, Permutation_app_swap_app|].
+      etransitivity; [apply Permutation_app_swap_app|].
+      apply Permutation_app_head, Permutation_app_swap_app.
+Qed.
+
+Lemma ecase_vok cenv penv fnames y arms :
+  Forall (fun p => identifiers.unique_bindings (snd p) ->
+                   vok (identifiers.bound_var (snd p)) (translate_exp cenv penv fnames (snd p))) arms ->
+  identifiers.unique_bindings (Ecase y arms) ->
+  vok (identifiers.bound_var (Ecase y arms)) (translate_exp cenv penv fnames (Ecase y arms)).
+Proof.
+  intros HF HU s term c bs s' H.
+  cbn [translate_exp] in H.
+  binv H M K.
+  eapply gen_arms_vok in M; eauto.
+  cbn in K; inversion K; subst; clear K.
+  eapply vfacts_perm; [exact M|].
+  (* the dispatch code and blocks only define "%t" names *)
+  unfold vl, defs_of; rewrite code_defs_app, blocks_defs_app, !filter_app; cbn.
+  rewrite ?app_nil_r; apply Permutation_refl.
+Qed.
+
+Ltac vok_steps :=
+  repeat (cbv beta zeta;
+          first [ apply vok_nov; solve [nov_solve]
+                | apply vok_prefix; [solve [nov_solve] | intro]
+                | match goal with
+                  | |- vok _ (match ?x with _ => _ end) => destruct x
+                  | |- vok _ ((match ?x with _ => _ end) _) => destruct x
+                  | |- vok _ (if ?x then _ else _) => destruct x
+                  end ]).
+
+Ltac vok_bind C1 C2 :=
+  try unfold bind_var_op;
+  eapply vok_bind_var;
+  [ eassumption
+  | match goal with
+    | IH : (identifiers.unique_bindings ?e' -> _) /\ _, HUe : identifiers.unique_bindings ?e' |- _ =>
+        exact (proj1 IH HUe)
+    end
+  | intros ? [->|?]; [apply C1 | apply C2; assumption] ].
+
+Theorem translate_exp_vok cenv penv fnames e :
+  identifiers.unique_bindings e ->
+  vok (identifiers.bound_var e) (translate_exp cenv penv fnames e).
+Proof.
+  enough (H : (identifiers.unique_bindings e ->
+               vok (identifiers.bound_var e) (translate_exp cenv penv fnames e)) /\
+              match e with
+              | Ecase _ arms =>
+                  Forall (fun p => identifiers.unique_bindings (snd p) ->
+                    vok (identifiers.bound_var (snd p)) (translate_exp cenv penv fnames (snd p))) arms
+              | _ => True
+              end) by apply H.
+  revert e; apply exp_ind'.
+  - intros x t ys e IH; split; [|exact I]; intros HU; inversion HU; subst.
+    cbn [translate_exp]; vok_steps;
+      vok_bind identifiers.Bound_Econstr1 identifiers.Bound_Econstr2.
+  - intros v; split; [intros HU; apply ecase_vok; auto | constructor].
+  - intros v l c e IHe IHl.
+    assert (F : Forall (fun p => identifiers.unique_bindings (snd p) ->
+                  vok (identifiers.bound_var (snd p)) (translate_exp cenv penv fnames (snd p)))
+                ((c, e) :: l)) by (constructor; [apply IHe | apply IHl]).
+    split; [intros HU; apply ecase_vok; auto | exact F].
+  - intros x t n y e IH; split; [|exact I]; intros HU; inversion HU; subst.
+    cbn [translate_exp]; vok_steps;
+      vok_bind identifiers.Bound_Eproj1 identifiers.Bound_Eproj2.
+  - intros x f ft ys e IH; split; [|exact I]; intros HU; inversion HU; subst.
+    cbn [translate_exp]; vok_steps;
+      vok_bind identifiers.Bound_Eletapp1 identifiers.Bound_Eletapp2.
+  - intros fds e IH; split; [|exact I]; intros HU; cbn [translate_exp]; vok_steps.
+  - intros f t ys; split; [|exact I]; intros HU; cbn [translate_exp]; vok_steps.
+  - intros x p e IH; split; [|exact I]; intros HU; inversion HU; subst.
+    cbn [translate_exp]; vok_steps;
+      vok_bind identifiers.Bound_Eprim_val1 identifiers.Bound_Eprim_val2.
+  - intros x p ys e IH; split; [|exact I]; intros HU; inversion HU; subst.
+    cbn [translate_exp]; vok_steps;
+      vok_bind identifiers.Bound_Eprim1 identifiers.Bound_Eprim2.
+  - intros x; split; [|exact I]; intros HU; cbn [translate_exp]; vok_steps.
+Qed.
+
+(** No "%v" name is defined twice in a function: parameters and the variables
+    bound in the body are pairwise distinct. *)
+Definition v_unique (args : list raw_id) (body : block typ * list (block typ)) : Prop :=
+  let '(entry, blks) := body in NoDup (args ++ filter is_v (flat_map block_defs (entry :: blks))).
+
+Theorem translate_exp_to_block_v_unique cenv penv fnames params e body :
+  NoDup params ->
+  (forall x, In x params -> identifiers.bound_var e x -> False) ->
+  identifiers.unique_bindings e ->
+  translate_exp_to_block cenv penv fnames e = Ret body ->
+  v_unique (map var_to_id params) body.
+Proof.
+  intros Hp Hd HU; unfold translate_exp_to_block.
+  destruct (translate_exp cenv penv fnames e 0) as [|[[[term code] bs] s']] eqn:H;
+    intros Hr; inversion Hr; subst; clear Hr.
+  apply (translate_exp_vok cenv penv fnames e HU) in H as [I N].
+  unfold v_unique; cbn [flat_map block_defs blk_id blk_code app].
+  change (filter is_v (Name "entry" :: ?l)) with (filter is_v l).
+  apply NoDup_app; auto.
+  - apply FinFun.Injective_map_NoDup; auto; intros ? ? ?; now apply var_to_id_inj.
+  - intros id H1 H2; apply in_map_iff in H1 as (x & <- & Hx).
+    destruct (I _ H2) as (y & Hy & Heq); apply var_to_id_inj in Heq; subst; eauto.
+Qed.
+
+Lemma translate_fundefs_v_unique cenv penv fnames fds tles :
+  identifiers.unique_bindings_fundefs fds ->
+  translate_fundefs cenv penv fnames fds = Ret tles ->
+  forall d, In (TLE_Definition d) tles -> v_unique (df_args d) (df_instrs d).
+Proof.
+  revert tles; induction fds as [f t params body fds' IH|]; intros tles HU H d Hin; cbn in H.
+  - inversion HU; subst.
+    match goal with
+    | H1 : Ensembles.Disjoint _ (identifiers.bound_var body) (Ensembles_util.FromList params) |- _ => rename H1 into Hd1
+    end.
+    destruct (translate_exp_to_block cenv penv fnames body) as [|instrs] eqn:Hb; [discriminate|].
+    destruct (translate_fundefs cenv penv fnames fds') as [|rest] eqn:Hr; [discriminate|].
+    inversion H; subst; clear H.
+    destruct Hin as [Heq|Hin]; [|eapply IH; eauto].
+    inversion Heq; subst; cbn.
+    eapply translate_exp_to_block_v_unique; eauto.
+    intros x Hx Hb'; eapply disjoint_elim; [exact Hd1 | exact Hb' | exact Hx].
+  - inversion H; subst; destruct Hin.
+Qed.
+
+(** Milestone 1c: if the input program has unique bindings (an invariant
+    CertiCoq's earlier passes establish), then in every translated function no
+    "%v" name (parameter or bound variable) is defined twice. *)
+Theorem translate_program_v_unique cenv penv prog tles :
+  identifiers.unique_bindings prog ->
+  translate_program cenv penv prog = Ret tles ->
+  forall d, In (TLE_Definition d) tles -> v_unique (df_args d) (df_instrs d).
+Proof.
+  unfold translate_program; intros HU H d Hin.
+  destruct prog;
+    try (match type of H with context [translate_exp_to_block ?a ?b ?c ?d] =>
+           destruct (translate_exp_to_block a b c d) as [|instrs] eqn:Hb; try rewrite Hb in H;
+           [discriminate|] end;
+         inversion H; subst; clear H;
+         destruct Hin as [Heq|Hin]; [discriminate|];
+         apply in_app_or in Hin as [Hin|[Heq|[]]];
+         [ now apply prim_decls_no_defs in Hin
+         | inversion Heq; subst; cbn;
+           apply (translate_exp_to_block_v_unique _ _ _ [] _ _ (NoDup_nil _) (fun _ H _ => H) HU Hb) ];
+         fail).
+  inversion HU; subst.
+  match type of H with context [translate_fundefs ?a ?b ?c ?d] =>
+    destruct (translate_fundefs a b c d) as [|fdefs] eqn:Hf end; try rewrite Hf in H; [discriminate|].
+  match type of H with context [translate_exp_to_block ?a ?b ?c ?d] =>
+    destruct (translate_exp_to_block a b c d) as [|instrs] eqn:Hb end; try rewrite Hb in H; [discriminate|].
+  inversion H; subst; clear H.
+  destruct Hin as [Heq|Hin]; [discriminate|].
+  apply in_app_or in Hin as [Hin|Hin]; [now apply prim_decls_no_defs in Hin|].
+  apply in_app_or in Hin as [Hin|[Heq|[]]].
+  - eapply translate_fundefs_v_unique; eauto.
+  - inversion Heq; subst; cbn.
+    exact (translate_exp_to_block_v_unique _ _ _ [] _ _ (NoDup_nil _) (fun _ H _ => H) H2 Hb).
+Qed.
