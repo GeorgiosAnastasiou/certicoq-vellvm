@@ -1,4 +1,3 @@
-Unset Universe Checking.
 
 From Coq Require Import List ZArith Strings.String.
 From ExtLib Require Import Monads.

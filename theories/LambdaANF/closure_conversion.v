@@ -290,7 +290,7 @@ Section CC.
               (* environment argument to construct the closure *)
               y <- get_name x clo_suffix ;;
               ret (y, fun e => Econstr y clo_tag [x; env] e)
-      | BoundVar => ret (x, id)
+      | BoundVar => ret (x, @id exp)
         end
       | None =>
         (* check if its a "global" function (i.e. one with no fvs) *)
@@ -301,14 +301,14 @@ Section CC.
           y <- get_name x clo_suffix ;;
           g_env <- get_name x "bogus_env" ;;
           ret (y, fun e => Econstr g_env c_env [] (Econstr y clo_tag [x; g_env] e))
-        | None => ret (x, id) (* should never reach here *)
+        | None => ret (x, @id exp) (* should never reach here *)
         end
     end.
   
   Fixpoint get_vars (xs : list var) (map : VarInfoMap) (gfuns : GFunMap)
            (c : ctor_tag) (Γ : var) : ccstate (list var * (exp -> exp)) :=
     match xs with
-      | [] => ret ([], id)
+      | [] => ret ([], @id exp)
       | x :: xs =>
         t1 <- get_var x map gfuns c Γ ;;
         let '(y, f) := t1 in
@@ -442,7 +442,7 @@ Section CC.
                           (Eapp ptr ft (Γ :: xs'))), fun e => g1 (g2 e))
     | Eprim_val x prim e' =>
       ef <- exp_closure_conv e' (Maps.PTree.set x BoundVar mapfv) gfuns c Γ ;;
-      ret (Eprim_val x prim ((snd ef) (fst ef)), id)
+      ret (Eprim_val x prim ((snd ef) (fst ef)), @id exp)
     | Eprim x prim ys e' =>
       t1 <- get_vars ys mapfv gfuns c Γ ;;
       let '(ys', f) := t1 in

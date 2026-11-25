@@ -75,9 +75,9 @@ Qed.
 
 #[global] Instance PreOrder_Included {A} : PreOrder (@Included A).
 Proof.
-  constructor. 
-  now apply Included_refl.
-  intros ? ? ? ? ?. now eapply Included_trans; eauto.
+  constructor.
+  - intros s x Hx. exact Hx.
+  - intros s1 s2 s3 H1 H2 x Hx. exact (H2 x (H1 x Hx)).
 Qed.
 
 Lemma Same_set_refl A (s : Ensemble A) :
@@ -103,10 +103,10 @@ Qed.
 
 #[global] Instance Equivalence_Same_set {A} : Equivalence (@Same_set A).
 Proof.
-  constructor. 
-  now apply Same_set_refl.
-  intros ? ? ?. now eapply Same_set_sym.
-  intros ? ? ? ? ?. now eapply Same_set_trans; eauto.
+  constructor.
+  - intros s. apply Same_set_refl.
+  - intros s1 s2 H. now eapply Same_set_sym.
+  - intros s1 s2 s3 H1 H2. now eapply Same_set_trans; eauto.
 Qed.
 
 #[global] Hint Immediate Same_set_refl Included_refl : Ensembles_DB.

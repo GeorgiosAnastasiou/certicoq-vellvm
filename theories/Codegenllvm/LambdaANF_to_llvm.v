@@ -1,4 +1,3 @@
-Unset Universe Checking.
 
 From Coq Require Import Strings.String BinNums ZArith List FMapAVL Floats.
 From ExtLib Require Import Monads.
